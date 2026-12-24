@@ -1,4 +1,4 @@
-import type { Doc } from "./model";
+import { Doc, readingOrder } from "./model";
 
 function download(name: string, data: BlobPart, type: string) {
   const a = document.createElement("a");
@@ -9,16 +9,23 @@ function download(name: string, data: BlobPart, type: string) {
 }
 
 /** 選択枠やグリッドを除いた図を文字列にする */
-function serialize(el: SVGSVGElement, doc: Doc, overlay = false) {
+export type SvgMode = "full" | "share" | "seats";
+function serialize(el: SVGSVGElement, doc: Doc, mode: SvgMode = "full") {
+  const overlay = mode === "seats";
   const svg = el.cloneNode(true) as SVGSVGElement;
   svg.querySelectorAll(overlay ? "[data-ui],[data-base]" : "[data-ui]").forEach((n) => n.remove());
+  if (mode === "share") svg.querySelectorAll("image").forEach((n) => n.remove()); // 下絵
   svg.querySelectorAll("[class]").forEach((n) => n.classList.remove("dim"));
+  const items = readingOrder(doc.items);
+  items.forEach((i) => { const g = svg.querySelector(`#item-${i.id}`); g?.parentNode!.appendChild(g); });
+  // "transparent" は Inkscape などで黒く塗られるので none にする
+  svg.querySelectorAll('[fill="transparent"]').forEach((n) => n.setAttribute("fill", "none"));
   svg.setAttribute("width", String(doc.width));
   svg.setAttribute("height", String(doc.height));
   if (!overlay) {
     const meta = document.createElementNS("http://www.w3.org/2000/svg", "metadata");
-    meta.textContent = JSON.stringify(doc);
-    svg.prepend(meta);
+    meta.textContent = JSON.stringify({ ...doc, items });
+    if (mode === "full") svg.prepend(meta); // 再編集用のデータ
     // 在籍ツールで class="occupied" を付けた席の色
     const style = document.createElementNS("http://www.w3.org/2000/svg", "style");
     style.textContent = ".occupied .seat-face{fill:#ffd8a8}.occupied .seat-label{visibility:hidden}.occupied .seat-user{visibility:visible}";
@@ -27,9 +34,9 @@ function serialize(el: SVGSVGElement, doc: Doc, overlay = false) {
   return new XMLSerializer().serializeToString(svg);
 }
 
-/** overlay=true なら番号・名前だけの透過SVG(同じ座標系で重ねられる) */
-export const exportSvg = (el: SVGSVGElement, doc: Doc, overlay: boolean) =>
-  download(overlay ? "seats-overlay.svg" : "layout.svg", serialize(el, doc, overlay), "image/svg+xml");
+/** full: 再編集できる / share: 下絵と編集データなし / seats: 座席だけの透過SVG */
+export const exportSvg = (el: SVGSVGElement, doc: Doc, mode: SvgMode) =>
+  download({ full: "layout.svg", share: "layout-share.svg", seats: "seats-overlay.svg" }[mode], serialize(el, doc, mode), "image/svg+xml");
 
 /** JPEG1枚を1ページに貼ったPDFを作る(用紙の1pxを0.75ptにする) */
 function pdf(jpeg: Uint8Array, pw: number, ph: number, w: number, h: number) {

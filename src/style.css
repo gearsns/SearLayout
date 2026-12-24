@@ -60,7 +60,8 @@ button[aria-pressed=true]{background:#d5f0ec;border-color:#0f9d8a;font-weight:bo
 nav button.primary{background:#0f9d8a;border-color:#0f9d8a;color:#fff;text-align:center}
 .danger{color:#b3261e}
 :focus-visible,.file:focus-within{outline-color:#0f9d8a}
-.inline{border-color:#0f9d8a}
+.inline{border-color:#0f9d8a;font:inherit;resize:none;white-space:pre}
+aside textarea{display:block;width:100%;font:inherit;border:1px solid #9aabc7;border-radius:6px;padding:4px 8px;resize:vertical}
 input[type=checkbox],input[type=range]{accent-color:#0f9d8a}
 aside{padding:0}
 aside header{padding:14px;border-bottom:1px solid #dbe4e7}

@@ -36,8 +36,16 @@ export function ends(i: Item) {
 /* ---- 描画順: items の並びがそのまま描画順(後ろほど手前) ---- */
 const rank = (i: Item) => ({ area: 0, wall: 1, door: 2 } as Partial<Record<Kind, number>>)[i.kind] ?? 3;
 
+/** 机・部屋・丸机は90°単位の回転を「回転なし」にする(90°と270°は幅と高さを入れ替える) */
+export function settle(i: Pick<Item, "kind" | "w" | "h" | "rot">) {
+  const { kind, w, h, rot } = i;
+  if (!["desk", "area", "round"].includes(kind) || rot % 90 !== 0) return { w, h, rot };
+  return rot % 180 ? { w: h, h: w, rot: 0 } : { w, h, rot: 0 };
+}
+
 /** 描画順を保存していない以前のデータは、種類順(従来の見た目)に並べる */
-export const normalize = (d: Doc): Doc => d.ordered ? d : { ...d, ordered: true, items: [...d.items].sort((a, b) => rank(a) - rank(b)) };
+const settleAll = (d: Doc): Doc => d.items.every((i) => settle(i).rot === i.rot) ? d : { ...d, items: d.items.map((i) => ({ ...i, ...settle(i) })) };
+export const normalize = (d: Doc): Doc => settleAll(d.ordered ? d : { ...d, ordered: true, items: [...d.items].sort((a, b) => rank(a) - rank(b)) });
 
 /** 追加するときは種類に合った位置へ(部屋が座席を覆わないように) */
 export function insert(list: Item[], item: Item) {
@@ -72,6 +80,28 @@ export function reorder(list: Item[], ids: string[], move: Move): Item[] {
     out.splice(to, 0, item);
   }
   return move === "forward" ? out : out.reverse();
+}
+
+/** 左上から(行ごとに左→右)の順。重なっているものどうしの前後は変えないので、見た目は同じ */
+export function readingOrder(list: Item[]): Item[] {
+  const no = numberSeats(list, "row", "", 0, 6);
+  // 枠からはみ出す文字や壁の端も、重なりの判定に含める
+  const area = (i: Item): Item => {
+    const lines = i.label.split("\n");
+    if (i.kind === "wall") return { ...i, w: i.w + i.h, h: i.h + 4 };
+    return { ...i, w: Math.max(i.w, ...lines.map((l) => l.length * 14)) + 4, h: Math.max(i.h, lines.length * 17) + 4 };
+  };
+  const boxes = list.map(area);
+  const rest = list.map((item, n) => ({ item, box: boxes[n] }));
+  const out: Item[] = [];
+  while (rest.length) {
+    let best = 0; // 先頭は、いつでも次に置ける
+    for (let n = 1; n < rest.length; n++) {
+      if (no.get(rest[n].item.id)! < no.get(rest[best].item.id)! && !rest.slice(0, n).some((r) => overlaps(r.box, rest[n].box))) best = n;
+    }
+    out.push(rest.splice(best, 1)[0].item);
+  }
+  return out;
 }
 
 /* ---- まとめて変形 ---- */

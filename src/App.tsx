@@ -1,6 +1,6 @@
 import { For, Show, onMount, createEffect, createMemo, createSignal, onCleanup } from "solid-js";
 import { createStore, reconcile, unwrap } from "solid-js/store";
-import { Doc, Item, Kind, Order, emptyDoc, makeItem, ends, numberSeats, uid, Move, insert, normalize, reorder, bounds, rotateAround, scaleFrom, fitName } from "./model";
+import { Doc, Item, Kind, Order, emptyDoc, makeItem, ends, numberSeats, uid, Move, insert, normalize, reorder, bounds, rotateAround, scaleFrom, fitName, settle } from "./model";
 import Shape from "./Shape";
 import Manual from "./Manual";
 import { exportSvg, exportImage, importSvg } from "./svg";
@@ -127,7 +127,7 @@ export default function App() {
     const k = Math.SQRT1_2, round = (v: number) => Math.round(v * 1000) / 1000;
     list.forEach((i) => {
       const dx = i.x - pivot.x, dy = i.y - pivot.y;
-      patch(i.id, { x: round(pivot.x + (dx - dy) * k), y: round(pivot.y + (dx + dy) * k), rot: (i.rot + 45) % 360 });
+      patch(i.id, { x: round(pivot.x + (dx - dy) * k), y: round(pivot.y + (dx + dy) * k), ...settle({ kind: i.kind, w: i.w, h: i.h, rot: (i.rot + 45) % 360 }) });
     });
     pivot.key = keyOf();
   };
@@ -173,11 +173,11 @@ export default function App() {
       setSel([...new Set([...base, ...hit])]);
     }, () => setBox(undefined));
   };
-  const transform = (e: PointerEvent, item: Item, mode: "resize" | "rotate") => {
+  const transform = (e: PointerEvent, item: Item, mode: "resize" | "rotate", sx = 1, sy = 1) => {
     e.stopPropagation();
     if (secondary(e)) return;
     const { id, x, y, w, h, rot, kind, flipX, flipY } = item;
-    const start = ends(item)[0];
+    const start = ends(item)[sx > 0 ? 0 : 1]; // 壁:固定する側の端
     const rad = (rot * Math.PI) / 180, cos = Math.cos(rad), sin = Math.sin(rad);
     let saved = false;
     track((ev) => {
@@ -186,19 +186,24 @@ export default function App() {
       if (mode === "rotate") {
         const step = ev.shiftKey ? 1 : 15;
         const deg = (Math.atan2(dy, dx) * 180) / Math.PI + 90;
-        return patch(id, { rot: (Math.round(deg / step) * step + 360) % 360 });
+        return patch(id, settle({ kind, w, h, rot: (Math.round(deg / step) * step + 360) % 360 }));
       }
       if (kind === "wall") {
         // 反対側の端を固定して長さだけ変える
         const q = stick(p, [id]);
-        const len = Math.max(10, Math.round((q.x - start.x) * cos + (q.y - start.y) * sin));
-        return patch(id, { w: len, x: start.x + (len * cos) / 2, y: start.y + (len * sin) / 2 });
+        const len = Math.max(10, Math.round(sx * ((q.x - start.x) * cos + (q.y - start.y) * sin)));
+        return patch(id, { w: len, x: start.x + (sx * len * cos) / 2, y: start.y + (sx * len * sin) / 2 });
       }
-      // 左上の角を固定してサイズ変更。ドアは反対側へ引くと反転
+      // 対角の角を固定してサイズ変更。ドアは反対側へ引くと反転
       const size = (v: number) => kind === "door" ? (v < 0 ? -1 : 1) * Math.max(10, Math.abs(snap(v))) : Math.max(10, snap(v));
-      const nw = size(dx * cos + dy * sin + w / 2);
-      const nh = size(-dx * sin + dy * cos + h / 2);
-      const mx = (nw - w) / 2, my = (nh - h) / 2;
+      const rw = sx * (dx * cos + dy * sin) + w / 2, rh = sy * (-dx * sin + dy * cos) + h / 2;
+      let nw = size(rw), nh = size(rh);
+      if (ev.shiftKey) {
+        // 縦横比を固定。大きく引いた方の倍率に合わせる
+        nw = size(w * Math.max(Math.abs(rw) / w, Math.abs(rh) / h) * (rw < 0 ? -1 : 1));
+        nh = Math.max(10, Math.round((Math.abs(nw) * h) / w)) * (kind === "door" && rh < 0 ? -1 : 1);
+      }
+      const mx = (sx * (nw - w)) / 2, my = (sy * (nh - h)) / 2;
       patch(id, { w: Math.abs(nw), h: Math.abs(nh), flipX: !!flipX !== nw < 0, flipY: !!flipY !== nh < 0, x: x + mx * cos - my * sin, y: y + mx * sin + my * cos });
     });
   };
@@ -206,11 +211,11 @@ export default function App() {
   const [turning, setTurning] = createSignal<{ x: number; y: number; w: number; h: number; deg: number }>();
   const group = createMemo(() => turning() ?? (selected().length > 1 ? { ...bounds(selected()), deg: 0 } : undefined));
   /** 複数選択の全体を回転・拡大縮小する */
-  const transformGroup = (e: PointerEvent, mode: "resize" | "rotate") => {
+  const transformGroup = (e: PointerEvent, mode: "resize" | "rotate", sx = 1, sy = 1) => {
     e.stopPropagation();
     if (secondary(e)) return;
     const origin = selected().map((i) => ({ ...unwrap(i) }));
-    const b = bounds(origin), corner = { x: b.x - b.w / 2, y: b.y - b.h / 2 };
+    const b = bounds(origin), corner = { x: b.x - (sx * b.w) / 2, y: b.y - (sy * b.h) / 2 }; // 固定する対角
     let saved = false;
     track((ev) => {
       if (!saved) { commit(); saved = true; }
@@ -219,14 +224,15 @@ export default function App() {
         const unit = ev.shiftKey ? 1 : 15;
         const deg = Math.round(((Math.atan2(p.y - b.y, p.x - b.x) * 180) / Math.PI + 90) / unit) * unit;
         setTurning({ ...b, deg });
-        return origin.forEach((o) => patch(o.id, rotateAround(o, b, deg)));
+        return origin.forEach((o) => { const r = rotateAround(o, b, deg); patch(o.id, { ...r, ...settle({ ...o, rot: r.rot }) }); });
       }
-      // 左上を固定し、対角線の方向に引いた分だけ拡大縮小する
-      const raw = ((p.x - corner.x) * b.w + (p.y - corner.y) * b.h) / (b.w * b.w + b.h * b.h);
+      // 対角を固定し、対角線の方向に引いた分だけ拡大縮小する
+      const raw = ((p.x - corner.x) * sx * b.w + (p.y - corner.y) * sy * b.h) / (b.w * b.w + b.h * b.h);
       const s = Math.max(0.1, snap(b.w * raw) / b.w);
       origin.forEach((o) => patch(o.id, scaleFrom(o, corner, s)));
     }, () => setTurning(undefined));
   };
+  const CORNERS = [[-1, -1], [1, -1], [-1, 1], [1, 1]];
   type P = { x: number; y: number };
   /** 近くの壁の端があればそこへ、なければ10px単位の位置へ */
   const stick = (p: P, skip: string[]) =>
@@ -263,6 +269,7 @@ export default function App() {
   };
 
   const [editing, setEditing] = createSignal<{ id: string; key: "label" | "name" }>();
+  const dblEdit = (id: string, key: "label" | "name") => { if (mode() !== "move" && !space()) setEditing({ id, key }); };
   const finish = (target: { id: string; key: "label" | "name" }, value?: string) => {
     if (editing() !== target) return;
     setEditing(undefined);
@@ -330,6 +337,13 @@ export default function App() {
   addEventListener("blur", closeMenu);
   onCleanup(() => { removeEventListener("pointerdown", closeOutside, true); removeEventListener("wheel", closeOutside, true); removeEventListener("blur", closeMenu); });
 
+  const commitOutside = (e: Event) => {
+    const a = document.activeElement as HTMLElement | null;
+    if (a?.matches(".inline,aside input,aside textarea") && e.target !== a) a.blur();
+  };
+  addEventListener("pointerdown", commitOutside, true);
+  onCleanup(() => removeEventListener("pointerdown", commitOutside, true));
+
   const [top, setTop] = createSignal<"file" | "tool" | "help">();
   const [manual, setManual] = createSignal(false);
   const [checking, setChecking] = createSignal(false);
@@ -360,12 +374,12 @@ export default function App() {
   const onKey = (e: KeyboardEvent) => {
     if (manual()) return; // マニュアル表示中は図を操作しない
     // 図の上にマウスがあるときだけ。ボタンのキーボード操作は妨げない
-    if (e.code === "Space" && (space() || view.matches(":hover")) && !(e.target as HTMLElement).matches("input:not([type=range]):not([type=file]),select")) {
+    if (e.code === "Space" && (space() || view.matches(":hover")) && !(e.target as HTMLElement).matches("input:not([type=range]):not([type=file]),select,textarea")) {
       e.preventDefault();
       (document.activeElement as HTMLElement | null)?.blur();
       return setSpace(true);
     }
-    if ((e.target as HTMLElement).matches("input:not([type=checkbox]),select")) return;
+    if ((e.target as HTMLElement).matches("input:not([type=checkbox]),select,textarea")) return;
     const mod = e.ctrlKey || e.metaKey, key = e.key.toLowerCase();
     if (e.key === "Escape" && top()) return setTop(undefined);
     if (e.key === "Escape") return menu() ? closeMenu() : setSel([]);
@@ -421,8 +435,9 @@ export default function App() {
                     <Btn label="名簿CSVを読み込む…" hint="番号,名前,タグ;タグ" run={() => csvInput.click()} />
                     <Btn label="下絵の画像を選ぶ…" run={() => bgInput.click()} />
                     <hr />
-                    <Btn label="SVGで保存" hint="再編集できます" run={() => exportSvg(svg, doc, false)} />
-                    <Btn label="座席情報だけのSVG" run={() => exportSvg(svg, doc, true)} />
+                    <Btn label="SVGで保存" hint="再編集できます" run={() => exportSvg(svg, doc, "full")} />
+                    <Btn label="配布用SVG" hint="下絵なし・再編集不可" run={() => exportSvg(svg, doc, "share")} />
+                    <Btn label="座席情報だけのSVG" run={() => exportSvg(svg, doc, "seats")} />
                     <Btn label="PNGで書き出す" run={() => saveImage("png")} />
                     <Btn label="JPGで書き出す" run={() => saveImage("jpg")} />
                     <Btn label="PDFで書き出す" run={() => saveImage("pdf")} />
@@ -490,11 +505,13 @@ export default function App() {
             <g id={`item-${i.id}`} class={dim(i) ? "dim" : ""} transform={`translate(${i.x} ${i.y})`}
               data-base={i.kind === "seat" ? undefined : ""} data-seat={i.kind === "seat" ? i.label : undefined}
               data-name={i.name || undefined} data-tags={i.tags.join(" ") || undefined}
-              onPointerDown={(e) => drag(e, i)} onDblClick={() => setEditing({ id: i.id, key: nameOnly(i) ? "name" : "label" })}>
+              onPointerDown={(e) => drag(e, i)} onDblClick={() => dblEdit(i.id, nameOnly(i) ? "name" : "label")}>
               <g transform={`rotate(${i.rot})`}><Shape item={i} /></g>
-              <text text-anchor="middle" dominant-baseline="middle" font-size={i.kind === "seat" ? "11" : "14"} fill="#14213d" class="seat-label" visibility={nameOnly(i) ? "hidden" : undefined}>{i.label}</text>
+              <text text-anchor="middle" dominant-baseline="middle" transform={i.kind === "text" ? `rotate(${i.rot})` : undefined} font-size={i.kind === "seat" ? "11" : "14"} fill="#14213d" class="seat-label" visibility={nameOnly(i) ? "hidden" : undefined}>
+                <For each={i.label.split("\n")}>{(line, n) => <tspan x="0" dy={n() ? "1.2em" : `${-0.6 * (i.label.split("\n").length - 1)}em`}>{line || "\u00a0"}</tspan>}</For>
+              </text>
               <Show when={i.kind === "seat"}>
-                <text class="seat-user" y="4" text-anchor="middle" visibility={show_() === "number" ? "hidden" : undefined} data-max={Math.max(2, Math.floor(i.w / 10))} font-size={String(fitName(i.name, Math.max(2, Math.floor(i.w / 10))).size)} font-weight="700" fill="#14213d" onDblClick={(e) => { e.stopPropagation(); setEditing({ id: i.id, key: "name" }); }}>{fitName(i.name, Math.max(2, Math.floor(i.w / 10))).text}</text>
+                <text class="seat-user" y="4" text-anchor="middle" visibility={show_() === "number" ? "hidden" : undefined} data-max={Math.max(2, Math.floor(i.w / 10))} font-size={String(fitName(i.name, Math.max(2, Math.floor(i.w / 10))).size)} font-weight="700" fill="#14213d" onDblClick={(e) => { e.stopPropagation(); dblEdit(i.id, "name"); }}>{fitName(i.name, Math.max(2, Math.floor(i.w / 10))).text}</text>
                 <Show when={i.name}><title>{`${i.label} ${i.name}`}</title></Show>
               </Show>
             </g>
@@ -505,7 +522,11 @@ export default function App() {
               <Show when={sel().length === 1}>
                 <line y1={-i.h / 2 - 4} y2={-i.h / 2 - 24} pointer-events="none" />
                 <circle cy={-i.h / 2 - 24} r="7" fill="#fff" style={{ cursor: "grab" }} onPointerDown={(e) => transform(e, i, "rotate")} />
-                <rect x={i.w / 2 - 3} y={i.h / 2 - 3} width="12" height="12" fill="#fff" style={{ cursor: "nwse-resize" }} onPointerDown={(e) => transform(e, i, "resize")} />
+                <For each={i.kind === "wall" ? [[-1, 0], [1, 0]] : CORNERS}>{([sx, sy]) =>
+                  <rect data-corner={`${sx},${sy}`} x={sx * (i.w / 2 + 3) - 6} y={sy * (i.h / 2 + 3) - 6} width="12" height="12" fill="#fff"
+                    style={{ cursor: !sy ? "ew-resize" : sx * sy > 0 ? "nwse-resize" : "nesw-resize" }}
+                    onPointerDown={(e) => transform(e, i, "resize", sx, sy || 1)} />
+                }</For>
               </Show>
             </g>
           )}</For>
@@ -514,20 +535,25 @@ export default function App() {
               <rect x={-g().w / 2 - 8} y={-g().h / 2 - 8} width={g().w + 16} height={g().h + 16} fill="none" pointer-events="none" />
               <line y1={-g().h / 2 - 8} y2={-g().h / 2 - 28} pointer-events="none" />
               <circle data-handle="rotate" cy={-g().h / 2 - 28} r="7" fill="#fff" style={{ cursor: "grab" }} onPointerDown={(e) => transformGroup(e, "rotate")} />
-              <rect data-handle="resize" x={g().w / 2 + 2} y={g().h / 2 + 2} width="12" height="12" fill="#fff" style={{ cursor: "nwse-resize" }} onPointerDown={(e) => transformGroup(e, "resize")} />
+              <For each={CORNERS}>{([sx, sy]) =>
+                <rect data-handle={sx > 0 && sy > 0 ? "resize" : `resize${sx},${sy}`} x={sx * (g().w / 2 + 8) - 6} y={sy * (g().h / 2 + 8) - 6} width="12" height="12" fill="#fff"
+                  style={{ cursor: sx * sy > 0 ? "nwse-resize" : "nesw-resize" }} onPointerDown={(e) => transformGroup(e, "resize", sx, sy)} />
+              }</For>
             </g>
           )}</Show>
           <Show when={box()}>{(b) => <rect data-ui="" x={b().x} y={b().y} width={b().w} height={b().h} fill="rgba(15,157,138,.12)" stroke="#0f9d8a" />}</Show>
         </svg>
         <Show when={editing()} keyed>{(t) => {
           const i = doc.items.find((i) => i.id === t.id)!;
-          return <input class="inline" style={{ left: `${i.x * zoom()}px`, top: `${(i.y + 0) * zoom()}px` }}
+          const multi = t.key === "label" && i.kind !== "seat";
+          return <textarea class="inline" rows={i[t.key].split("\n").length} style={{ left: `${i.x * zoom()}px`, top: `${(i.y + 0) * zoom()}px` }}
             value={i[t.key]}
             ref={(el) => queueMicrotask(() => { el.focus(); el.select(); })}
             onBlur={(e) => finish(t, e.currentTarget.value)}
+            onInput={(e) => { e.currentTarget.rows = e.currentTarget.value.split("\n").length; }}
             onKeyDown={(e) => {
               if (e.isComposing) return; // 日本語変換の確定Enterは無視
-              if (e.key === "Enter") finish(t, e.currentTarget.value);
+              if (e.key === "Enter" && !(multi && e.shiftKey)) { e.preventDefault(); finish(t, e.currentTarget.value); }
               if (e.key === "Escape") finish(t);
             }} />;
         }}</Show>
@@ -607,7 +633,11 @@ export default function App() {
           return <Show when={item()}>
             <details open>
               <summary>内容</summary>
-              <label>{item().kind === "seat" ? "座席番号" : "表示する文字"}<input value={item().label} onChange={(e) => edit({ label: e.currentTarget.value })} /></label>
+              <Show when={item().kind === "seat"} fallback={
+                <label>表示する文字<textarea rows="3" value={item().label} onChange={(e) => edit({ label: e.currentTarget.value })} /></label>
+              }>
+                <label>座席番号<input value={item().label} onChange={(e) => edit({ label: e.currentTarget.value })} /></label>
+              </Show>
               <Show when={item().kind === "seat"}>
                 <label>座る人<input value={item().name} onChange={(e) => edit({ name: e.currentTarget.value })} /></label>
                 <label>タグ(空白区切り)<input value={item().tags.join(" ")} onChange={(e) => edit({ tags: e.currentTarget.value.split(/\s+/).filter(Boolean) })} /></label>
@@ -619,6 +649,9 @@ export default function App() {
                 <Num label={item().kind === "wall" ? "長さ" : "幅"} value={item().w} set={(w) => edit({ w })} />
                 <Num label={item().kind === "wall" ? "厚み" : "高さ"} value={item().h} set={(h) => edit({ h })} />
               </div>
+              <Show when={item().kind !== "wall"}>
+                <button disabled={item().w === item().h} onClick={() => { const s = Math.max(item().w, item().h); edit({ w: s, h: s }); }}>縦横を同じにする</button>
+              </Show>
             </details>
           </Show>;
         }}</Show>
